@@ -152,18 +152,24 @@ func Build(targetAlias string) error {
 		winssh.StreamOut, winssh.StreamErr = prevWinOut, prevWinErr
 	}()
 
+	// Post-mortem hints are collected here and printed after the TUI exits.
+	// Writing to stderr while bubbletea owns the screen shifts the cursor and
+	// the final repaint lands mid-frame, leaving a torn duplicate box.
+	var hints strings.Builder
 	var workErr error
 	go func() {
 		defer func() { runner.Finish(workErr) }()
-		workErr = doBake(runner, targetAlias)
+		workErr = doBake(runner, targetAlias, &hints)
 	}()
-	if err := runner.Run(); err != nil {
-		return err
+	runErr := runner.Run()
+	fmt.Fprint(os.Stderr, hints.String())
+	if runErr != nil {
+		return runErr
 	}
 	return workErr
 }
 
-func doBake(r *tui.Runner, targetAlias string) error {
+func doBake(r *tui.Runner, targetAlias string, hints *strings.Builder) error {
 	cache, err := cacheDir()
 	if err != nil {
 		return err
@@ -237,9 +243,9 @@ func doBake(r *tui.Runner, targetAlias string) error {
 	r.Log("Windows install (~30 min). FirstLogonCommand runs setup-ssh.ps1.")
 	if err := runInstall(bakeInstance, repackedISO, virtioISO, answerISO); err != nil {
 		r.End("install", err)
-		fmt.Fprintf(os.Stderr, "\nbake failed; leaving %s in place for debugging.\n", bakeInstance)
-		fmt.Fprintf(os.Stderr, "  incus console %s --type=vga\n", bakeInstance)
-		fmt.Fprintf(os.Stderr, "  incus delete --force %s   # when done\n", bakeInstance)
+		fmt.Fprintf(hints, "\nbake failed; leaving %s in place for debugging.\n", bakeInstance)
+		fmt.Fprintf(hints, "  incus console %s --type=vga\n", bakeInstance)
+		fmt.Fprintf(hints, "  incus delete --force %s   # when done\n", bakeInstance)
 		return fmt.Errorf("run install: %w", err)
 	}
 	r.End("install", nil)
@@ -249,12 +255,12 @@ func doBake(r *tui.Runner, targetAlias string) error {
 	r.Log("SSHing into bake VM, installing VS 2022 Build Tools + chocolatey (~15 min)")
 	if err := installToolchain(bakeInstance); err != nil {
 		r.End("provision", err)
-		fmt.Fprintf(os.Stderr, "\ntoolchain install failed; %s left in place for debugging.\n", bakeInstance)
+		fmt.Fprintf(hints, "\ntoolchain install failed; %s left in place for debugging.\n", bakeInstance)
 		return fmt.Errorf("install toolchain: %w", err)
 	}
 	if err := shutdownBake(r, bakeInstance); err != nil {
 		r.End("provision", err)
-		fmt.Fprintf(os.Stderr, "\nshutdown failed; %s left in place for debugging.\n", bakeInstance)
+		fmt.Fprintf(hints, "\nshutdown failed; %s left in place for debugging.\n", bakeInstance)
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	r.End("provision", nil)
@@ -264,7 +270,7 @@ func doBake(r *tui.Runner, targetAlias string) error {
 	err = publishBake(r, bakeInstance, targetAlias)
 	r.End("publish", err)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\npublish failed; %s left in place for debugging.\n", bakeInstance)
+		fmt.Fprintf(hints, "\npublish failed; %s left in place for debugging.\n", bakeInstance)
 		return fmt.Errorf("publish: %w", err)
 	}
 	_ = incus.Delete(bakeInstance)
@@ -713,8 +719,10 @@ func publishBake(r *tui.Runner, name, alias string) error {
 	// won't exist on whoever imports the published image.
 	_ = runFG("incus", "config", "unset", name, "raw.qemu")
 	_ = runFG("incus", "config", "unset", name, "raw.apparmor")
-	r.Log("incus publish %s --alias %s", name, alias)
-	return runFG("incus", "publish", name, "--alias", alias)
+	// --reuse replaces an existing alias (re-bake via `krapow bake`) instead
+	// of failing after a ~45-min bake with "Aliases already exists".
+	r.Log("incus publish %s --alias %s --reuse", name, alias)
+	return runFG("incus", "publish", name, "--alias", alias, "--reuse")
 }
 
 // ---------- shell helpers ----------
