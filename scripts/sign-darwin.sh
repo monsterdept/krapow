@@ -5,10 +5,10 @@
 # produces (linux + darwin × amd64 + arm64). The first check exits early for
 # anything non-Darwin so the linux builds aren't affected.
 #
-# Required env (from the release workflow's secrets):
-#   APPLE_DEVELOPER_ID            — Apple ID email associated with the cert
-#   APPLE_TEAM_ID                 — 10-char team identifier
-#   APPLE_APP_SPECIFIC_PASSWORD   — app-specific password for notarytool
+# Required env for notarization (from the release workflow's secrets):
+#   APPLE_API_KEY_PATH  — path to the App Store Connect API key (.p8)
+#   APPLE_API_KEY       — that key's ID
+#   APPLE_API_ISSUER    — the App Store Connect issuer ID
 #
 # The signing identity itself is matched by "Developer ID Application" — the
 # apple-actions/import-codesign-certs step in CI imports the .p12 into a
@@ -33,9 +33,6 @@ case "$TARGET" in
   *) exit 0 ;;
 esac
 
-: "${APPLE_DEVELOPER_ID:?must be set}"
-: "${APPLE_TEAM_ID:?must be set}"
-
 echo "==> codesigning $BINARY ($TARGET)"
 codesign --force --options runtime --timestamp \
     --sign "Developer ID Application" \
@@ -46,7 +43,9 @@ if [[ "${KRAPOW_SKIP_NOTARIZE:-}" == "1" ]]; then
     exit 0
 fi
 
-: "${APPLE_APP_SPECIFIC_PASSWORD:?must be set}"
+: "${APPLE_API_KEY_PATH:?must be set}"
+: "${APPLE_API_KEY:?must be set}"
+: "${APPLE_API_ISSUER:?must be set}"
 
 # notarytool accepts .zip/.dmg/.pkg, not raw Mach-O — wrap, submit, wait,
 # discard. The notarization ticket is registered with Apple against this
@@ -56,9 +55,9 @@ ZIP="${BINARY}.notarize.zip"
 echo "==> notarizing $BINARY"
 ditto -c -k --keepParent "$BINARY" "$ZIP"
 xcrun notarytool submit "$ZIP" \
-    --apple-id "$APPLE_DEVELOPER_ID" \
-    --team-id "$APPLE_TEAM_ID" \
-    --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+    --key "$APPLE_API_KEY_PATH" \
+    --key-id "$APPLE_API_KEY" \
+    --issuer "$APPLE_API_ISSUER" \
     --wait
 rm "$ZIP"
 echo "==> notarization accepted for $BINARY"
