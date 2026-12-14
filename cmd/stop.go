@@ -92,15 +92,21 @@ func doStopOrDestroy(name string, destroy bool) error {
 	}
 
 	if s.EffectiveIsolation() == "host" {
+		launch := hostmac.Launch(s.EffectiveLaunch())
+		if launch == hostmac.LaunchDaemon {
+			if err := hostmac.EnsureSudo(); err != nil {
+				return fmt.Errorf("managing a daemon needs sudo: %w", err)
+			}
+		}
 		if destroy {
-			fmt.Printf("==> destroying host-isolated runner %s (LaunchAgent + ~/.krapow/runners/%s)\n", name, name)
-			if err := hostmac.Destroy(name); err != nil {
+			fmt.Printf("==> destroying host-isolated runner %s (%s plist + ~/.krapow/runners/%s)\n", name, launch, name)
+			if err := hostmac.Destroy(name, launch); err != nil {
 				fmt.Printf("    (warn) host destroy: %v\n", err)
 			}
 			return state.Remove(name)
 		}
-		fmt.Printf("==> unloading LaunchAgent for %s\n", name)
-		return hostmac.Bootout(name)
+		fmt.Printf("==> unloading %s for %s\n", launch, name)
+		return hostmac.Bootout(name, launch)
 	}
 
 	if s.EffectiveBackend() == "tart" {

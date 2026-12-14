@@ -109,7 +109,7 @@ func runnerState(idx map[string]map[string]githubapi.Runner, r state.Runner) str
 // Host-isolated runners have no VM — we report the LaunchAgent's state.
 func vmState(r state.Runner) string {
 	if r.EffectiveIsolation() == "host" {
-		return hostmac.State(r.Name)
+		return hostmac.State(r.Name, hostmac.Launch(r.EffectiveLaunch()))
 	}
 	if r.EffectiveBackend() == "tart" {
 		return tart.State(r.Name)

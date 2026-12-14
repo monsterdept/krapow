@@ -1,14 +1,22 @@
 // Package hostmac runs a GitHub Actions runner on the macOS host itself,
-// supervised by launchd as a LaunchAgent. Each runner gets a per-name
-// working directory at ~/.krapow/runners/<name>/ where the actions-runner
-// agent is installed and where _work/ workspaces live.
+// supervised by launchd. Each runner gets a per-name working directory at
+// ~/.krapow/runners/<name>/ where the actions-runner agent is installed and
+// where _work/ workspaces live.
 //
-// No sudo, no service users, no VM. The runner runs as the current user
-// with the user's real HOME — codesign/notarize/keychain access all work
-// out of the box. The only env override is TMPDIR (so per-runner temp files
-// don't pile up in /var/folders). State pollution (gh auth, gitconfig, npm
-// caches) is the accepted cost of --isolation host; users who want hard
-// isolation use --isolation vm.
+// Two launchd modes are supported:
+//
+//   - LaunchAgent (default): a per-user job in ~/Library/LaunchAgents. It
+//     starts at login, so the Mac needs a desktop or auto-login session.
+//   - LaunchDaemon (opt-in, --launch daemon): a system job in
+//     /Library/LaunchDaemons that runs as the current user. It starts at boot
+//     with no login. Installing and removing it needs sudo.
+//
+// No service users, no VM. The runner runs as the current user with the
+// user's real HOME — codesign/notarize/keychain access all work out of the
+// box. The only env override is TMPDIR (so per-runner temp files don't pile
+// up in /var/folders). State pollution (gh auth, gitconfig, npm caches) is the
+// accepted cost of --isolation host; users who want hard isolation use
+// --isolation vm.
 package hostmac
 
 import (
@@ -27,7 +35,7 @@ import (
 var plistTmpl string
 
 // wrapperScript is dropped into each runner's home as `krapow-runner`. macOS
-// reports background LaunchAgents by ProgramArguments[0]'s basename — pointing
+// reports background launchd jobs by ProgramArguments[0]'s basename — pointing
 // launchd at this wrapper means notifications and Login Items both show
 // "krapow-runner" instead of the generic "run.sh".
 //
@@ -37,6 +45,41 @@ var wrapperScript []byte
 // LabelPrefix is the launchd label namespace for krapow-managed runners.
 // Used both to build per-runner labels and to enumerate orphans in `clean`.
 const LabelPrefix = "com.monsterdept.krapow."
+
+// LaunchDaemonsDir is the system-wide directory launchd loads daemons from.
+const LaunchDaemonsDir = "/Library/LaunchDaemons"
+
+// Launch selects how launchd supervises a host-isolated runner.
+type Launch string
+
+const (
+	// LaunchAgent runs the runner in the user's launchd domain and starts it
+	// at login. This is the default.
+	LaunchAgent Launch = "agent"
+	// LaunchDaemon runs the runner in the system domain, as the current user,
+	// and starts it at boot without a login.
+	LaunchDaemon Launch = "daemon"
+)
+
+// ParseLaunch maps the --launch flag to a Launch. The empty string means
+// LaunchAgent, so state written before the flag existed keeps its behavior.
+func ParseLaunch(s string) (Launch, error) {
+	switch s {
+	case "", string(LaunchAgent):
+		return LaunchAgent, nil
+	case string(LaunchDaemon):
+		return LaunchDaemon, nil
+	}
+	return "", fmt.Errorf("--launch %q is not valid; allowed: agent, daemon", s)
+}
+
+// domain returns the launchctl domain target a job of this mode lives in.
+func (l Launch) domain() string {
+	if l == LaunchDaemon {
+		return "system"
+	}
+	return userDomain()
+}
 
 // Label returns the launchd label for a runner (e.g. com.monsterdept.krapow.foo).
 func Label(name string) string { return LabelPrefix + name }
@@ -73,9 +116,17 @@ func LaunchAgentPath(name string) (string, error) {
 	return filepath.Join(d, Label(name)+".plist"), nil
 }
 
+// PlistPath returns where a runner's plist is installed for the given mode.
+func PlistPath(name string, l Launch) (string, error) {
+	if l == LaunchDaemon {
+		return filepath.Join(LaunchDaemonsDir, Label(name)+".plist"), nil
+	}
+	return LaunchAgentPath(name)
+}
+
 // PrepareHome creates the per-runner working directory and its private
-// TMPDIR, and drops in the `krapow-runner` wrapper script that the
-// LaunchAgent's ProgramArguments points at. Idempotent.
+// TMPDIR, and drops in the `krapow-runner` wrapper script that the launchd
+// job's ProgramArguments points at. Idempotent.
 func PrepareHome(name string) error {
 	rh, err := RunnerHome(name)
 	if err != nil {
@@ -143,45 +194,87 @@ func SandboxEnv(name string) ([]string, error) {
 	return sandboxEnv(rh), nil
 }
 
-// PlistVars is the template input for the embedded LaunchAgent plist.
+// PlistVars is the template input for the embedded launchd plist.
 type PlistVars struct {
 	Label      string
 	RunnerHome string
 	PATH       string
+	// Daemon is set for LaunchDaemon plists. Those name the user the job runs
+	// as, and they drop the session-type restriction and the log paths.
+	Daemon    bool
+	UserName  string
+	GroupName string
+	Home      string
 }
 
-// RenderPlist returns the plist XML for a runner. Exposed for testability
-// (no filesystem side effects) — callers usually want WritePlist.
-func RenderPlist(name string) (string, error) {
+// RenderPlist returns the plist XML for a runner in the given mode. Exposed
+// for testability (no filesystem side effects) — callers usually want
+// WritePlist.
+func RenderPlist(name string, l Launch) (string, error) {
 	rh, err := RunnerHome(name)
 	if err != nil {
 		return "", err
+	}
+	vars := PlistVars{
+		Label:      Label(name),
+		RunnerHome: rh,
+		PATH:       os.Getenv("PATH"),
+		Daemon:     l == LaunchDaemon,
+	}
+	if vars.Daemon {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		u, err := currentUser()
+		if err != nil {
+			return "", err
+		}
+		vars.UserName = u.Username
+		vars.GroupName = u.GroupName
+		vars.Home = home
 	}
 	t, err := template.New("plist").Parse(plistTmpl)
 	if err != nil {
 		return "", err
 	}
 	var sb strings.Builder
-	err = t.Execute(&sb, PlistVars{
-		Label:      Label(name),
-		RunnerHome: rh,
-		PATH:       os.Getenv("PATH"),
-	})
+	err = t.Execute(&sb, vars)
 	return sb.String(), err
 }
 
-// WritePlist generates and installs the LaunchAgent plist for a runner in
-// the user's real ~/Library/LaunchAgents/ so launchd loads it at login.
-func WritePlist(name string) error {
+// WritePlist generates and installs the launchd plist for a runner in the
+// given mode. An agent plist goes straight into ~/Library/LaunchAgents. A
+// daemon plist is staged in the runner home and then installed into
+// /Library/LaunchDaemons with `sudo`.
+func WritePlist(name string, l Launch) error {
+	content, err := RenderPlist(name, l)
+	if err != nil {
+		return err
+	}
+	if l == LaunchDaemon {
+		rh, err := RunnerHome(name)
+		if err != nil {
+			return err
+		}
+		stage := filepath.Join(rh, Label(name)+".plist")
+		if err := os.WriteFile(stage, []byte(content), 0o644); err != nil {
+			return err
+		}
+		dest, err := PlistPath(name, l)
+		if err != nil {
+			return err
+		}
+		if out, err := runPrivileged("install", "-o", "root", "-g", "wheel", "-m", "0644", stage, dest); err != nil {
+			return fmt.Errorf("install %s: %w: %s", dest, err, strings.TrimSpace(out))
+		}
+		return nil
+	}
 	pp, err := LaunchAgentPath(name)
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(pp), 0o755); err != nil {
-		return err
-	}
-	content, err := RenderPlist(name)
-	if err != nil {
 		return err
 	}
 	return os.WriteFile(pp, []byte(content), 0o644)
@@ -197,52 +290,85 @@ func userDomain() string {
 	return "user/" + strconv.Itoa(os.Getuid())
 }
 
-// Bootstrap loads the plist via `launchctl bootstrap user/<uid>`. Treats
-// already-loaded as success so `krapow start` is idempotent.
-func Bootstrap(name string) error {
-	pp, err := LaunchAgentPath(name)
+// runPrivileged runs a command as root through `sudo -n`, so it never waits
+// for a password. Callers that may need one call EnsureSudo first, from
+// outside any TUI.
+func runPrivileged(args ...string) (string, error) {
+	out, err := exec.Command("sudo", append([]string{"-n"}, args...)...).CombinedOutput()
+	return string(out), err
+}
+
+// EnsureSudo asks for the sudo password on the terminal and caches it for
+// the runPrivileged calls that follow. Call it before a TUI starts or before
+// a command that touches /Library/LaunchDaemons.
+func EnsureSudo() error {
+	cmd := exec.Command("sudo", "-v")
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// Bootstrap loads a runner's plist into launchd. Treats already-loaded as
+// success so `krapow start` is idempotent.
+func Bootstrap(name string, l Launch) error {
+	pp, err := PlistPath(name, l)
 	if err != nil {
 		return err
 	}
-	out, err := exec.Command("launchctl", "bootstrap", userDomain(), pp).CombinedOutput()
-	if err == nil {
+	if l == LaunchDaemon {
+		out, err := runPrivileged("launchctl", "bootstrap", "system", pp)
+		if err == nil || alreadyLoaded(out) {
+			return nil
+		}
+		return fmt.Errorf("sudo launchctl bootstrap %s: %w: %s", pp, err, strings.TrimSpace(out))
+	}
+	out, err := exec.Command("launchctl", "bootstrap", l.domain(), pp).CombinedOutput()
+	if err == nil || alreadyLoaded(string(out)) {
 		return nil
 	}
-	s := string(out)
-	if strings.Contains(s, "already") || strings.Contains(s, "exists") {
-		return nil
-	}
-	return fmt.Errorf("launchctl bootstrap %s: %w: %s", pp, err, strings.TrimSpace(s))
+	return fmt.Errorf("launchctl bootstrap %s: %w: %s", pp, err, strings.TrimSpace(string(out)))
 }
 
-// Bootout unloads the plist. Returns nil if it wasn't loaded.
-func Bootout(name string) error {
-	target := userDomain() + "/" + Label(name)
+func alreadyLoaded(out string) bool {
+	return strings.Contains(out, "already") || strings.Contains(out, "exists")
+}
+
+// Bootout unloads a runner's job. Returns nil if it wasn't loaded.
+func Bootout(name string, l Launch) error {
+	target := l.domain() + "/" + Label(name)
+	if l == LaunchDaemon {
+		out, err := runPrivileged("launchctl", "bootout", target)
+		if err == nil || notLoaded(out) {
+			return nil
+		}
+		return fmt.Errorf("sudo launchctl bootout %s: %w: %s", target, err, strings.TrimSpace(out))
+	}
 	out, err := exec.Command("launchctl", "bootout", target).CombinedOutput()
-	if err == nil {
+	if err == nil || notLoaded(string(out)) {
 		return nil
 	}
-	s := string(out)
-	if strings.Contains(s, "No such process") || strings.Contains(s, "Could not find") {
-		return nil
-	}
-	return fmt.Errorf("launchctl bootout %s: %w: %s", target, err, strings.TrimSpace(s))
+	return fmt.Errorf("launchctl bootout %s: %w: %s", target, err, strings.TrimSpace(string(out)))
 }
 
-// State reports whether the LaunchAgent is currently loaded:
-// "running" (loaded), "stopped" (plist on disk but not loaded), or "absent".
+func notLoaded(out string) bool {
+	return strings.Contains(out, "No such process") || strings.Contains(out, "Could not find")
+}
+
+// State reports whether a runner's job is loaded in launchd: "running"
+// (loaded), "stopped" (plist on disk but not loaded), or "absent".
 //
 // "running" here means "launchd has the job"; if the supervised process
 // itself is crash-looping, GitHub will show the runner as Offline anyway.
-func State(name string) string {
-	target := userDomain() + "/" + Label(name)
+func State(name string, l Launch) string {
+	target := l.domain() + "/" + Label(name)
 	cmd := exec.Command("launchctl", "print", target)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err == nil {
 		return "running"
 	}
-	pp, err := LaunchAgentPath(name)
+	pp, err := PlistPath(name, l)
 	if err != nil {
 		return "absent"
 	}
@@ -252,16 +378,20 @@ func State(name string) string {
 	return "absent"
 }
 
-// Destroy unloads the LaunchAgent and removes the plist + runner home.
+// Destroy unloads the runner's job and removes its plist + runner home.
 // Best-effort: returns the first error but always tries every step so a
 // partial install leaves no stragglers behind.
-func Destroy(name string) error {
+func Destroy(name string, l Launch) error {
 	var firstErr error
-	if err := Bootout(name); err != nil && firstErr == nil {
+	if err := Bootout(name, l); err != nil && firstErr == nil {
 		firstErr = err
 	}
-	if pp, err := LaunchAgentPath(name); err == nil {
-		if rerr := os.Remove(pp); rerr != nil && !os.IsNotExist(rerr) && firstErr == nil {
+	if pp, err := PlistPath(name, l); err == nil {
+		if l == LaunchDaemon {
+			if out, rerr := runPrivileged("rm", "-f", pp); rerr != nil && firstErr == nil {
+				firstErr = fmt.Errorf("sudo rm %s: %w: %s", pp, rerr, strings.TrimSpace(out))
+			}
+		} else if rerr := os.Remove(pp); rerr != nil && !os.IsNotExist(rerr) && firstErr == nil {
 			firstErr = fmt.Errorf("rm %s: %w", pp, rerr)
 		}
 	}
@@ -275,7 +405,8 @@ func Destroy(name string) error {
 
 // LocalRunners enumerates names of host-isolated runners visible on disk —
 // either via a plist in ~/Library/LaunchAgents or a runner home directory.
-// Used by `clean` to find orphans not tracked in state.
+// Used by `clean` to find orphans not tracked in state. Daemon plists are not
+// scanned, so an orphaned daemon must be removed by hand.
 func LocalRunners() ([]string, error) {
 	seen := map[string]struct{}{}
 

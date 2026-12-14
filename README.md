@@ -71,6 +71,13 @@ krapow init mac --repo owner/name
 
 Each `init` boots a VM, installs the GitHub Actions runner, registers it (against `--repo` for a repo runner, or `--org` for an org runner), and starts it as a service. The runner name defaults to `<platform>-runner-<6 random chars>`; override with `--name`.
 
+A macOS runner on the host itself (`--isolation host`, the default for `init mac`) is supervised by launchd. Pick how it starts with `--launch`:
+
+- `--launch agent` (default): a LaunchAgent in `~/Library/LaunchAgents`. It starts at login, so the Mac needs a desktop or auto-login session.
+- `--launch daemon`: a LaunchDaemon in `/Library/LaunchDaemons` that runs as your user. It starts at boot with no login, which suits a headless Mac. Installing, starting, stopping, and removing it uses `sudo`, and krapow asks for your password on the terminal before it does any of that. Daemon runners don't write a `run.log`; the runner's own logs are under `~/.krapow/runners/<name>/actions-runner/_diag`.
+
+Daemon runners have no desktop session, so jobs that need a window server (Xcode UI tests, simulators) won't work on them. The keychain is also locked until a user logs in, so jobs that read secrets from it may fail.
+
 Day to day:
 
 ```sh

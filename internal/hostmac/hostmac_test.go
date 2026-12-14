@@ -15,7 +15,7 @@ func TestRenderPlistContainsKeyFields(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
 
-	got, err := RenderPlist("test-runner")
+	got, err := RenderPlist("test-runner", LaunchAgent)
 	if err != nil {
 		t.Fatalf("RenderPlist: %v", err)
 	}

@@ -120,7 +120,7 @@ func runClean(yes bool) error {
 					fmt.Printf("    (warn) incus delete: %v\n", err)
 				}
 			case "host":
-				if err := hostmac.Destroy(o.name); err != nil {
+				if err := hostmac.Destroy(o.name, hostmac.LaunchAgent); err != nil {
 					fmt.Printf("    (warn) hostmac destroy: %v\n", err)
 				}
 			}

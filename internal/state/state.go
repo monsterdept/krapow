@@ -17,8 +17,18 @@ type Runner struct {
 	Isolation string    `json:"isolation,omitempty"` // "vm", "container", or "host"; empty == "vm" (pre-isolation records)
 	Repo      string    `json:"repo"`                // "owner/name" when Scope=="repo"; "orgname" when Scope=="org"
 	Scope     string    `json:"scope,omitempty"`     // "repo" or "org"; empty == "repo" (pre-org-runner records)
+	Launch    string    `json:"launch,omitempty"`    // host runners only: "agent" or "daemon"; empty == "agent"
 	Labels    string    `json:"labels"`
 	Created   time.Time `json:"created"`
+}
+
+// EffectiveLaunch returns r.Launch with the legacy default ("agent") applied.
+// Host runners created before --launch existed are LaunchAgents.
+func (r *Runner) EffectiveLaunch() string {
+	if r.Launch == "" {
+		return "agent"
+	}
+	return r.Launch
 }
 
 // EffectiveBackend returns r.Backend with the legacy default ("incus") applied

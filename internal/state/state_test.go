@@ -22,3 +22,13 @@ func TestEffectiveIsolationExplicit(t *testing.T) {
 		}
 	}
 }
+
+// TestEffectiveLaunch: records from before --launch existed are LaunchAgents.
+func TestEffectiveLaunch(t *testing.T) {
+	if got := (&Runner{}).EffectiveLaunch(); got != "agent" {
+		t.Fatalf("EffectiveLaunch() with empty Launch = %q; want %q", got, "agent")
+	}
+	if got := (&Runner{Launch: "daemon"}).EffectiveLaunch(); got != "daemon" {
+		t.Fatalf("EffectiveLaunch() with daemon = %q; want %q", got, "daemon")
+	}
+}

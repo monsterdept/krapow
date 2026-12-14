@@ -65,7 +65,7 @@ func initLinuxCmd() *cobra.Command {
 		Aliases: []string{"lin"},
 		Short:   "Launch a Linux runner (Ubuntu via Incus on Linux hosts; Ubuntu ARM via Tart on macOS hosts)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runInit(linuxKind, name, labels, repo, org, isolation, plain, 0)
+			return runInit(linuxKind, name, labels, repo, org, isolation, "", plain, 0)
 		},
 	}
 	addScopeFlags(c, &repo, &org)
@@ -77,7 +77,7 @@ func initLinuxCmd() *cobra.Command {
 }
 
 func initMacCmd() *cobra.Command {
-	var name, labels, repo, org, isolation string
+	var name, labels, repo, org, isolation, launch string
 	var plain bool
 	c := &cobra.Command{
 		Use:     "mac",
@@ -87,13 +87,14 @@ func initMacCmd() *cobra.Command {
 			if runtime.GOOS != "darwin" {
 				return fmt.Errorf("`krapow init mac` requires a macOS host (Tart wraps Apple's Virtualization.framework); current GOOS=%s", runtime.GOOS)
 			}
-			return runInit(macKind, name, labels, repo, org, isolation, plain, 0)
+			return runInit(macKind, name, labels, repo, org, isolation, launch, plain, 0)
 		},
 	}
 	addScopeFlags(c, &repo, &org)
 	c.Flags().StringVar(&name, "name", "", "instance + runner name (default: mac-runner-<6 alphanum>)")
 	c.Flags().StringVar(&labels, "labels", "self-hosted,macOS,arm64,krapow", "comma-separated runner labels")
 	c.Flags().StringVar(&isolation, "isolation", "", "isolation mechanism (default per host+kind; see README)")
+	c.Flags().StringVar(&launch, "launch", "", "host runners only: agent (default, starts at login) or daemon (starts at boot, no login; needs sudo)")
 	c.Flags().BoolVar(&plain, "plain", false, "disable the interactive TUI and print plain status lines")
 	return c
 }
@@ -209,6 +210,19 @@ const (
 	macKind
 )
 
+// resolveLaunch validates --launch. It applies only to host-isolated mac
+// runners, so passing it anywhere else is an error rather than being ignored.
+func resolveLaunch(k kind, isolation, flag string) (hostmac.Launch, error) {
+	l, err := hostmac.ParseLaunch(flag)
+	if err != nil {
+		return "", err
+	}
+	if flag != "" && (k != macKind || isolation != "host") {
+		return "", fmt.Errorf("--launch only applies to `krapow init mac` with host isolation")
+	}
+	return l, nil
+}
+
 // resolveIsolation maps the user's --isolation flag (or "" for default) to a
 // concrete value validated against what krapow actually implements for this
 // (kind, host) today.
@@ -285,7 +299,7 @@ func runInitWin(name, labels, repo, org, isolation string, yesBuild, plain bool,
 			return err
 		}
 	}
-	return runInit(windowsKind, name, labels, repo, org, isolation, plain, diskGiB)
+	return runInit(windowsKind, name, labels, repo, org, isolation, "", plain, diskGiB)
 }
 
 func readYes() bool {
@@ -303,22 +317,27 @@ type initContext struct {
 	kind      kind
 	name      string
 	labels    string
-	owner     string // "owner/name" for repo runners, or "orgname" for org runners
-	scope     string // "repo" or "org"
-	target    string // API path prefix: "repos/owner/name" or "orgs/orgname"
-	ownerURL  string // "https://github.com/owner/name" or "https://github.com/orgname"
-	isolation string // resolved isolation: "vm" today; "host"/"container" land in later phases
+	owner     string         // "owner/name" for repo runners, or "orgname" for org runners
+	scope     string         // "repo" or "org"
+	target    string         // API path prefix: "repos/owner/name" or "orgs/orgname"
+	ownerURL  string         // "https://github.com/owner/name" or "https://github.com/orgname"
+	isolation string         // resolved isolation: "vm" today; "host"/"container" land in later phases
+	launch    hostmac.Launch // host runners only: how launchd supervises the runner
 	regToken  string
 	vmIP      string // populated by Windows ssh phase
 	diskGiB   int    // root disk size in GiB; only consulted on the windows path (0 elsewhere)
 }
 
-func runInit(k kind, name, labels, repoFlag, orgFlag, isolationFlag string, plain bool, diskGiB int) error {
+func runInit(k kind, name, labels, repoFlag, orgFlag, isolationFlag, launchFlag string, plain bool, diskGiB int) error {
 	owner, scope, target, err := resolveScope(repoFlag, orgFlag)
 	if err != nil {
 		return err
 	}
 	isolation, err := resolveIsolation(k, isolationFlag)
+	if err != nil {
+		return err
+	}
+	launch, err := resolveLaunch(k, isolation, launchFlag)
 	if err != nil {
 		return err
 	}
@@ -349,7 +368,16 @@ func runInit(k kind, name, labels, repoFlag, orgFlag, isolationFlag string, plai
 		target:    target,
 		ownerURL:  "https://github.com/" + owner,
 		isolation: isolation,
+		launch:    launch,
 		diskGiB:   diskGiB,
+	}
+
+	if launch == hostmac.LaunchDaemon {
+		// The daemon is installed with sudo -n, which never prompts. Ask for
+		// the password here on the terminal, before the TUI takes over.
+		if err := hostmac.EnsureSudo(); err != nil {
+			return fmt.Errorf("--launch daemon needs sudo: %w", err)
+		}
 	}
 
 	phases := phasesFor(k, ic.isolation)
@@ -404,7 +432,7 @@ func cleanupFailedInit(ic *initContext) {
 	// before activate persisted state.
 	if ic.kind == macKind && ic.isolation == "host" {
 		fmt.Fprintf(os.Stderr, "    destroying host-isolated runner %s\n", ic.name)
-		if err := hostmac.Destroy(ic.name); err != nil {
+		if err := hostmac.Destroy(ic.name, ic.launch); err != nil {
 			fmt.Fprintf(os.Stderr, "    (warn) hostmac destroy: %v\n", err)
 		}
 		_ = state.Remove(ic.name)
@@ -708,20 +736,21 @@ func doInitMacHost(r *tui.Runner, ic *initContext, vars provision.Vars) error {
 	r.End("provision", nil)
 
 	r.Start("activate")
-	plistPath, _ := hostmac.LaunchAgentPath(ic.name)
-	r.Log("writing %s", plistPath)
-	if err := hostmac.WritePlist(ic.name); err != nil {
+	plistPath, _ := hostmac.PlistPath(ic.name, ic.launch)
+	r.Log("writing %s (%s)", plistPath, ic.launch)
+	if err := hostmac.WritePlist(ic.name, ic.launch); err != nil {
 		r.End("activate", err)
 		return err
 	}
-	r.Log("launchctl bootstrap user/%d %s", os.Getuid(), filepath.Base(plistPath))
-	if err := hostmac.Bootstrap(ic.name); err != nil {
+	r.Log("loading %s", filepath.Base(plistPath))
+	if err := hostmac.Bootstrap(ic.name, ic.launch); err != nil {
 		r.End("activate", err)
 		return err
 	}
 	if err := state.Save(state.Runner{
 		Name: ic.name, Kind: "mac", Backend: "host", Isolation: ic.isolation,
 		Repo: ic.owner, Scope: ic.scope, Labels: ic.labels, Created: time.Now(),
+		Launch: string(ic.launch),
 	}); err != nil {
 		r.End("activate", err)
 		return err

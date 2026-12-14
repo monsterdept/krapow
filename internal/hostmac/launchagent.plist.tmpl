@@ -4,6 +4,12 @@
 <dict>
     <key>Label</key>
     <string>{{.Label}}</string>
+{{- if .Daemon}}
+    <key>UserName</key>
+    <string>{{.UserName}}</string>
+    <key>GroupName</key>
+    <string>{{.GroupName}}</string>
+{{- end}}
     <key>ProgramArguments</key>
     <array>
         <string>{{.RunnerHome}}/krapow-runner</string>
@@ -16,11 +22,16 @@
         <string>{{.RunnerHome}}/tmp</string>
         <key>PATH</key>
         <string>{{.PATH}}</string>
+{{- if .Daemon}}
+        <key>HOME</key>
+        <string>{{.Home}}</string>
+{{- end}}
     </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
+{{- if not .Daemon}}
     <key>LimitLoadToSessionType</key>
     <array>
         <string>Aqua</string>
@@ -30,5 +41,6 @@
     <string>{{.RunnerHome}}/run.log</string>
     <key>StandardErrorPath</key>
     <string>{{.RunnerHome}}/run.log</string>
+{{- end}}
 </dict>
 </plist>

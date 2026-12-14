@@ -40,12 +40,18 @@ func doStart(name string) error {
 	}
 
 	if s.EffectiveIsolation() == "host" {
-		st := hostmac.State(name)
+		launch := hostmac.Launch(s.EffectiveLaunch())
+		st := hostmac.State(name, launch)
 		if st == "running" {
 			fmt.Printf("==> host-isolated runner %s already loaded\n", name)
 		} else {
-			fmt.Printf("==> loading LaunchAgent for %s\n", name)
-			if err := hostmac.Bootstrap(name); err != nil {
+			if launch == hostmac.LaunchDaemon {
+				if err := hostmac.EnsureSudo(); err != nil {
+					return fmt.Errorf("loading a daemon needs sudo: %w", err)
+				}
+			}
+			fmt.Printf("==> loading %s for %s\n", launch, name)
+			if err := hostmac.Bootstrap(name, launch); err != nil {
 				return err
 			}
 		}
