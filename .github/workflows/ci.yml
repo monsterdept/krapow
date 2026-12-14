@@ -1,13 +1,6 @@
-# Continuous integration on krapow's own self-hosted runners. The point is
-# dogfooding — these runners are managed by `krapow init` and registered
-# with monsterdept/krapow under the labels below, so every PR exercises them
-# under low-stakes load. release.yml stays on GitHub-hosted runners as the
-# safety net: a broken self-hosted runner can't prevent a release.
-#
-# Forks: PRs from forks won't run automatically — outside-collaborator
-# approval is on for this repo. Otherwise unreviewed fork code would land
-# on our infrastructure. Don't change that without thinking through the
-# implications.
+# Continuous integration on GitHub-hosted runners. This repo is public, so
+# it doesn't use self-hosted runners: a pull request from a fork could run
+# arbitrary code on them. release.yml is GitHub-hosted for the same reason.
 name: ci
 
 on:
@@ -16,8 +9,7 @@ on:
     branches: [main]
 
 # Cancel in-flight runs on the same ref when a new push lands. Stops job
-# pile-ups while iterating on a PR and frees up the runners for the
-# latest commit.
+# pile-ups while iterating on a PR.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -29,20 +21,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Match the default labels set by `krapow init linux` / `init mac`.
-          # The trailing `krapow` label is the canary — it's the one we own,
-          # so it can't be matched by an unrelated self-hosted fleet.
           - platform: linux
-            labels: [self-hosted, linux, krapow]
+            os: ubuntu-latest
           - platform: macos
-            labels: [self-hosted, macOS, krapow]
-    runs-on: ${{ matrix.labels }}
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      # Pin to Go's stable channel rather than baking a specific version
-      # into the runner image — keeps the runner generic and the version
-      # bump a one-line change here.
+      # Track Go's stable channel; a version bump is a one-line change here.
       - uses: actions/setup-go@v5
         with:
           go-version: stable
