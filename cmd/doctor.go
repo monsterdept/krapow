@@ -42,6 +42,7 @@ func doctorCmd() *cobra.Command {
 					checkVsock,
 					checkDockerForwardConflict,
 					checkWindowsBuildDeps,
+					checkIncusVMLowlevel,
 				)
 			}
 			// Cross-platform: free-disk warning. macOS hosts pull ~30 GB tart
@@ -423,6 +424,95 @@ func checkWindowsBuildDeps() checkResult {
 		detail: "missing: " + strings.Join(missing, ", ") + " — only needed if you'll run `krapow init win` without a pre-built base image",
 		fix:    "sudo apt install -y " + strings.Join(missing, " "),
 	}
+}
+
+// checkIncusVMLowlevel catches the restricted-project trap that breaks
+// `krapow init win`. When the incus client talks to the daemon through a
+// restricted certificate / per-user project (the multi-user incus setup,
+// where `incus` group members land in a `user-<uid>` project with
+// `restricted: "true"`), low-level VM config keys are blocked by default.
+// The Windows base-image build sets two of them — raw.apparmor and raw.qemu —
+// so without `restricted.virtual-machines.lowlevel: allow` the bake dies with:
+//
+//	Failed checking if instance update allowed: Use of low-level config
+//	"raw.apparmor" on virtual-machine "krapow-win-bake-..."
+//
+// Only `init win` needs this, so it's a warn (like checkWindowsBuildDeps),
+// but the remediation is admin-only, so we surface the exact command.
+func checkIncusVMLowlevel() checkResult {
+	if _, err := exec.LookPath("incus"); err != nil {
+		// checkIncusReachable already failed loudly; stay quiet here.
+		return checkResult{status: statusSkip, name: "incus project allows low-level VM config", detail: "incus not on PATH"}
+	}
+	project := currentIncusProject()
+	if project == "" {
+		return checkResult{status: statusSkip, name: "incus project allows low-level VM config", detail: "could not determine current project"}
+	}
+	out, err := exec.Command("incus", "project", "show", project).CombinedOutput()
+	if err != nil {
+		return checkResult{status: statusSkip, name: "incus project allows low-level VM config", detail: strings.TrimSpace(string(out))}
+	}
+	cfg := parseIncusProjectConfig(string(out))
+	if cfg["restricted"] != "true" {
+		// Unrestricted project (e.g. default with admin access): low-level
+		// keys are allowed, nothing to warn about.
+		return checkResult{status: statusOK, name: "incus project allows low-level VM config", detail: "project " + project + " is not restricted"}
+	}
+	if cfg["restricted.virtual-machines.lowlevel"] == "allow" {
+		return checkResult{status: statusOK, name: "incus project allows low-level VM config", detail: "restricted project " + project + " allows it"}
+	}
+	return checkResult{
+		status: statusWarn,
+		name:   "incus project allows low-level VM config",
+		detail: "restricted project " + project + " blocks raw.apparmor/raw.qemu — `krapow init win` will fail (only matters if you build the Windows base image)",
+		fix:    "have an incus admin run: sudo incus project set " + project + " restricted.virtual-machines.lowlevel allow",
+	}
+}
+
+// currentIncusProject returns the name of the active incus project, parsed
+// from `incus project list` where the active row is suffixed " (current)".
+func currentIncusProject() string {
+	out, err := exec.Command("incus", "project", "list", "--format", "csv", "-c", "n").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.Contains(line, "(current)") {
+			return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), "(current)"))
+		}
+	}
+	return ""
+}
+
+// parseIncusProjectConfig pulls the `config:` block out of `incus project
+// show` YAML into a flat map. We avoid a YAML dependency — the block is a
+// simple two-space-indented `key: value` list and values we care about
+// (restricted, restricted.virtual-machines.lowlevel) are scalars. Quotes are
+// stripped so `"true"` compares as `true`.
+func parseIncusProjectConfig(yaml string) map[string]string {
+	cfg := map[string]string{}
+	inConfig := false
+	for _, line := range strings.Split(yaml, "\n") {
+		if strings.HasPrefix(line, "config:") {
+			inConfig = true
+			continue
+		}
+		if inConfig {
+			// The config block ends at the next top-level (unindented) key.
+			if line != "" && !strings.HasPrefix(line, " ") {
+				break
+			}
+			trimmed := strings.TrimSpace(line)
+			key, val, ok := strings.Cut(trimmed, ":")
+			if !ok {
+				continue
+			}
+			val = strings.TrimSpace(val)
+			val = strings.Trim(val, `"`)
+			cfg[strings.TrimSpace(key)] = val
+		}
+	}
+	return cfg
 }
 
 func checkDockerForwardConflict() checkResult {
